@@ -1,3 +1,9 @@
+# AgentRAG — kiến trúc tách lớp chạy local:
+#   streamlit (UI :8501) -> api (FastAPI :8000, REST + SSE)
+#   worker (tự đồng bộ knowledge + job queue)
+#   qdrant (vector database :6333)
+# SQLite (bots/conversations/usage/jobs) nằm ở ./storage/agentrag.db.
+
 services:
   # Vector database — thay thế ChromaDB.
   # Dashboard: http://localhost:6333/dashboard
@@ -12,28 +18,78 @@ services:
       - qdrant_storage:/qdrant/storage
     # Không đặt healthcheck ở đây: image qdrant/qdrant không có sẵn
     # curl/wget/nc nên healthcheck kiểu curl luôn fail và container bị
-    # gắn cờ (unhealthy) dù Qdrant vẫn chạy tốt. App tự đợi Qdrant sẵn
-    # sàng trong docker-entrypoint.sh trước khi chạy. Muốn kiểm tra
-    # Qdrant thì mở dashboard http://localhost:6333/dashboard.
+    # gắn cờ (unhealthy) dù Qdrant vẫn chạy tốt. Các service tự đợi
+    # Qdrant sẵn sàng trong docker-entrypoint.sh. Muốn kiểm tra Qdrant
+    # thì mở dashboard http://localhost:6333/dashboard.
 
-  # Streamlit UI + RAG harness. LLM vẫn chạy trên OpenAI API.
-  app:
+  # Backend FastAPI: RESTful API + SSE streaming.
+  # Tài liệu API: http://localhost:8000/docs
+  api:
     build: .
-    container_name: agentrag-app
+    container_name: agentrag-api
     restart: unless-stopped
+    command: ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
     ports:
-      - "8501:8501"
+      - "8000:8000"
     env_file:
       - .env
     environment:
-      # Trong mạng Docker nội bộ, app gọi Qdrant bằng tên service.
+      # Trong mạng Docker nội bộ, api gọi Qdrant bằng tên service.
       # Ghi đè QDRANT_URL trong .env (vốn là localhost cho chạy không Docker).
       QDRANT_URL: http://qdrant:6333
     volumes:
-      # Knowledge là file trên máy host: sửa file ngoài này là app thấy ngay.
+      # Knowledge là file trên máy host: sửa file ngoài này là hệ thống thấy ngay.
       - ./data:/app/data
+      # SQLite + file artifact (ảnh/Excel đã tạo) lưu trên máy host.
+      - ./storage:/app/storage
     depends_on:
       - qdrant
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
+
+  # Worker nền: theo dõi thư mục knowledge, file mới/sửa/xóa là tự
+  # train/dọn vector; đồng thời xử lý job queue (train lại toàn bộ...).
+  worker:
+    build: .
+    container_name: agentrag-worker
+    restart: unless-stopped
+    command: ["python", "-m", "src.worker"]
+    env_file:
+      - .env
+    environment:
+      QDRANT_URL: http://qdrant:6333
+      # API đã train lần đầu lúc khởi động; worker chỉ đồng bộ thay đổi.
+      AUTO_INGEST_ON_START: "false"
+    volumes:
+      - ./data:/app/data
+      - ./storage:/app/storage
+    depends_on:
+      - qdrant
+
+  # Giao diện Streamlit: client thuần của API, không giữ API key.
+  streamlit:
+    build: .
+    container_name: agentrag-streamlit
+    restart: unless-stopped
+    command: ["streamlit", "run", "src/app.py", "--server.address", "0.0.0.0", "--server.port", "8501"]
+    ports:
+      - "8501:8501"
+    environment:
+      API_BASE_URL: http://api:8000
+      WAIT_FOR_QDRANT: "false"
+      AUTO_INGEST_ON_START: "false"
+    depends_on:
+      - api
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 40s
+      retries: 3
 
 volumes:
   qdrant_storage:

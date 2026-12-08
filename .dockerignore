@@ -4,6 +4,6 @@
 __pycache__/
 *.pyc
 .DS_Store
-storage/chroma_db
+storage/
 qdrant_storage/
 data/knowledge/uploads/

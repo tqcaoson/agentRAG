@@ -8,3 +8,8 @@ storage/chroma_db
 qdrant_storage/
 .DS_Store
 /data/knowledge/uploads
+# SQLite + artifact runtime (bản tách lớp)
+storage/agentrag.db
+storage/agentrag.db-wal
+storage/agentrag.db-shm
+storage/artifacts/

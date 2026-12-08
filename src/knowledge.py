@@ -18,10 +18,12 @@ try:
         BASE_DIR,
         DATA_DIR,
         SUPPORTED_EXTENSIONS,
+        TEXT_EXTENSIONS,
         build_index,
         delete_source,
         ingest_file,
         iter_files,
+        load_text,
     )
     from .qdrant_store import (
         QDRANT_COLLECTION,
@@ -41,10 +43,12 @@ except ImportError:  # pragma: no cover - fallback for direct script execution
         BASE_DIR,
         DATA_DIR,
         SUPPORTED_EXTENSIONS,
+        TEXT_EXTENSIONS,
         build_index,
         delete_source,
         ingest_file,
         iter_files,
+        load_text,
     )
     from qdrant_store import (
         QDRANT_COLLECTION,
@@ -77,14 +81,27 @@ def resolve_source(source: str) -> Path:
     return candidate
 
 
-def _validate_filename(filename: str) -> str:
+def _validate_filename(filename: str, allowed: set | None = None) -> str:
     name = filename.strip()
     if not name or name in {".", ".."} or "/" in name or "\\" in name:
         raise ValueError(f"Tên file không hợp lệ: {filename!r}")
-    if Path(name).suffix.lower() not in SUPPORTED_EXTENSIONS:
-        allowed = ", ".join(sorted(SUPPORTED_EXTENSIONS))
-        raise ValueError(f"Chỉ hỗ trợ file {allowed}, nhận được: {name!r}")
+    allowed = allowed or SUPPORTED_EXTENSIONS
+    if Path(name).suffix.lower() not in allowed:
+        allowed_text = ", ".join(sorted(allowed))
+        raise ValueError(f"Chỉ hỗ trợ file {allowed_text}, nhận được: {name!r}")
     return name
+
+
+def _validate_folder(folder: str) -> str:
+    folder = (folder or "uploads").strip().strip("/")
+    if not folder or ".." in Path(folder).parts:
+        raise ValueError(f"Thư mục không hợp lệ: {folder!r}")
+    return folder
+
+
+def is_editable(source: str) -> bool:
+    """File text (.md/.txt/.csv) sửa trực tiếp được; PDF/DOCX chỉ xem."""
+    return Path(source).suffix.lower() in TEXT_EXTENSIONS
 
 
 def get_stats() -> dict:
@@ -154,6 +171,8 @@ def list_documents() -> list[dict]:
                 "source": source,
                 "name": path.name,
                 "folder": str(path.parent.relative_to(DATA_DIR)).replace(os.sep, "/"),
+                "extension": path.suffix.lower(),
+                "editable": is_editable(source),
                 "size_bytes": stat.st_size,
                 "modified": datetime.fromtimestamp(stat.st_mtime).strftime("%d/%m/%Y %H:%M"),
                 "chunks": chunks,
@@ -164,15 +183,25 @@ def list_documents() -> list[dict]:
 
 
 def read_document(source: str) -> str:
-    """Đọc nội dung gốc của 1 file knowledge (để hiển thị / sửa)."""
+    """Đọc nội dung của 1 file knowledge để hiển thị / sửa.
+
+    File text trả nội dung gốc; PDF/DOCX trả text đã trích xuất
+    (chỉ xem, không sửa trực tiếp được)."""
     path = resolve_source(source)
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file: {source}")
-    return path.read_text(encoding="utf-8")
+    if is_editable(source):
+        return path.read_text(encoding="utf-8")
+    return load_text(path)
 
 
 def save_document(source: str, content: str) -> dict:
-    """Ghi đè nội dung file rồi train lại file đó trong Qdrant."""
+    """Ghi đè nội dung file text rồi train lại file đó trong Qdrant."""
+    if not is_editable(source):
+        raise ValueError(
+            "Chỉ sửa trực tiếp được file .md/.txt/.csv. "
+            "Với PDF/DOCX, hãy upload file mới để thay thế."
+        )
     path = resolve_source(source)
     if not path.exists() or not path.is_file():
         raise FileNotFoundError(f"Không tìm thấy file: {source}")
@@ -182,11 +211,9 @@ def save_document(source: str, content: str) -> dict:
 
 
 def create_document(folder: str, filename: str, content: str) -> dict:
-    """Tạo file knowledge mới rồi train ngay."""
-    name = _validate_filename(filename)
-    folder = (folder or "uploads").strip().strip("/")
-    if not folder or ".." in Path(folder).parts:
-        raise ValueError(f"Thư mục không hợp lệ: {folder!r}")
+    """Tạo file knowledge dạng text mới rồi train ngay."""
+    name = _validate_filename(filename, allowed=TEXT_EXTENSIONS)
+    folder = _validate_folder(folder)
     target_dir = DATA_DIR / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     dest = target_dir / name
@@ -195,6 +222,26 @@ def create_document(folder: str, filename: str, content: str) -> dict:
     dest.write_text(content, encoding="utf-8")
     result = ingest_file(dest)
     return {"source": _relative_source(dest), "chunks": result["chunks"]}
+
+
+def save_uploaded_file(folder: str, filename: str, data: bytes) -> dict:
+    """Lưu file upload (kể cả PDF/DOCX) rồi train ngay.
+
+    File trùng tên sẽ bị ghi đè (coi như cập nhật tài liệu) và train lại.
+    """
+    name = _validate_filename(filename)
+    folder = _validate_folder(folder)
+    target_dir = DATA_DIR / folder
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / name
+    overwritten = dest.exists()
+    dest.write_bytes(data)
+    result = ingest_file(dest)
+    return {
+        "source": _relative_source(dest),
+        "chunks": result["chunks"],
+        "overwritten": overwritten,
+    }
 
 
 def delete_document(source: str) -> dict:
@@ -270,6 +317,7 @@ __all__ = [
     "delete_orphans",
     "find_orphans",
     "get_stats",
+    "is_editable",
     "list_chunks",
     "list_documents",
     "read_document",
@@ -277,6 +325,7 @@ __all__ = [
     "reingest_document",
     "resolve_source",
     "save_document",
+    "save_uploaded_file",
     "count_chunks",
     "delete_source",
 ]

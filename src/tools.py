@@ -106,7 +106,8 @@ def infer_generated_filename(prompt: str, default: str = "generated_answer.md") 
     return filename
 
 
-def generate_file_from_request(user_request: str, conversation_history=None) -> str:
+def build_file_request(user_request: str) -> tuple[str, str]:
+    """(filename, system_prompt) cho yêu cầu tạo file."""
     filename = infer_generated_filename(user_request)
     extension = Path(filename).suffix.lower() or ".md"
     format_guidance = {
@@ -123,14 +124,25 @@ def generate_file_from_request(user_request: str, conversation_history=None) -> 
         "and level of detail from the user's request. If details are missing, make coherent creative choices. "
         f"The target filename is {filename}. {format_guidance}"
     )
+    return filename, system_prompt
+
+
+def clean_generated_file_content(content: str) -> str:
+    """Bỏ code fence bao ngoài nếu model vẫn trả về."""
+    content = content.strip()
+    fenced = re.fullmatch(r"```(?:\w+)?\s*\n([\s\S]*?)\n```", content)
+    return fenced.group(1).strip() if fenced else content
+
+
+def generate_file_from_request(user_request: str, conversation_history=None) -> str:
+    _filename, system_prompt = build_file_request(user_request)
     content = generate_text(
         user_request,
         system_prompt,
         temperature=0.7,
         conversation_history=conversation_history,
-    ).strip()
-    fenced = re.fullmatch(r"```(?:\w+)?\s*\n([\s\S]*?)\n```", content)
-    return fenced.group(1).strip() if fenced else content
+    )
+    return clean_generated_file_content(content)
 
 
 def generate_image_from_request(user_request: str, conversation_history=None) -> GeneratedArtifact:
@@ -169,13 +181,13 @@ def summarize_tasks(csv_path: str | None = None) -> str:
     return "\n".join(lines)
 
 
-def create_weekly_plan(conversation_history=None) -> str:
+def build_weekly_plan_prompt() -> str:
     task_summary = summarize_tasks()
     context = "\n\n".join(
         f"Source: {item['source']}\n{item['content']}"
         for item in retrieve_context("personal project current status learning notes risks", top_k=4)
     )
-    prompt = f"""
+    return f"""
 Create a realistic 7-day weekly plan based on the following information.
 
 Task summary:
@@ -194,15 +206,20 @@ Output format:
 - Day 6: ...
 - Day 7: ...
 """
-    return answer_query(prompt, conversation_history=conversation_history)
 
 
-def create_project_report(conversation_history=None) -> str:
+def create_weekly_plan(conversation_history=None) -> str:
+    return answer_query(
+        build_weekly_plan_prompt(), conversation_history=conversation_history
+    )
+
+
+def build_project_report_prompt() -> str:
     context = "\n\n".join(
         f"Source: {item['source']}\n{item['content']}"
         for item in retrieve_context("goal requirements features current status risks", top_k=4)
     )
-    prompt = f"""
+    return f"""
 Create a personal project report from the following context.
 
 Context:
@@ -218,4 +235,9 @@ Return markdown with these sections:
 ## Risks
 ## Next Actions
 """
-    return answer_query(prompt, conversation_history=conversation_history)
+
+
+def create_project_report(conversation_history=None) -> str:
+    return answer_query(
+        build_project_report_prompt(), conversation_history=conversation_history
+    )

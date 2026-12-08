@@ -1,9 +1,20 @@
 qdrant-client==1.11.3
 openai==1.40.0
 openpyxl==3.1.5
-pandas==2.2.2
+# pandas/streamlit phải đủ mới để tương thích numpy 2 + pyarrow hiện tại,
+# nếu không st.dataframe/st.bar_chart sẽ crash lúc chạy.
+pandas>=2.2.3,<3
 python-dotenv==1.0.1
-streamlit==1.35.0
+streamlit>=1.50,<2
 tabulate==0.9.0
 posthog==3.5.0
 httpx<0.28
+# Backend API + streaming
+fastapi>=0.110,<1
+uvicorn>=0.29,<1
+python-multipart>=0.0.9
+# Analytics admin
+duckdb>=1.0,<2
+# Nạp tài liệu PDF/DOCX
+pypdf>=4.2,<6
+python-docx>=1.1,<2

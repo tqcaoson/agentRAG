@@ -14,9 +14,11 @@ from openpyxl.utils import get_column_letter
 try:
     from .model_provider import connection_error_hint
     from .query import generate_text
+    from .request_context import record_usage
 except ImportError:  # pragma: no cover
     from model_provider import connection_error_hint
     from query import generate_text
+    from request_context import record_usage
 
 
 def _history_as_prompt(conversation_history) -> str:
@@ -48,6 +50,10 @@ def generate_image_artifact(user_request, conversation_history, artifact_class, 
     except APIConnectionError as exc:
         # Tạo ảnh luôn dùng OpenAI nên hint cho provider openai.
         raise RuntimeError(connection_error_hint("openai")) from exc
+    # Ảnh tính phí theo lượt tạo, không theo token: ghi usage kind=image.
+    record_usage(
+        "image", "openai", os.getenv("OPENAI_IMAGE_MODEL", "gpt-image-1")
+    )
     image_result = response.data[0]
     encoded = getattr(image_result, "b64_json", None)
     image_url = getattr(image_result, "url", None)

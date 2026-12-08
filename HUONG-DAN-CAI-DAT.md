@@ -1,4 +1,4 @@
-# Hướng dẫn cài đặt AgentRAG (Docker + Qdrant)
+# Hướng dẫn cài đặt AgentRAG (Docker + Qdrant + FastAPI)
 
 Tài liệu này hướng dẫn cài đặt từ đầu trên máy cá nhân. Máy local chỉ làm
 harness (chạy app + Qdrant), LLM dùng OpenAI API nên cần có key OpenAI.
@@ -64,8 +64,8 @@ Các giá trị còn lại để mặc định là chạy được:
 - `OPENAI_CHAT_MODEL=gpt-4o-mini`
 - `OPENAI_EMBEDDING_MODEL=text-embedding-3-small`
 - `QDRANT_COLLECTION=home_knowledge`
-- `QDRANT_URL=http://localhost:6333` — khi chạy bằng Compose, app trong
-  container tự dùng `http://qdrant:6333` nên bạn không cần sửa dòng này.
+- `QDRANT_URL=http://localhost:6333` — khi chạy bằng Compose, api/worker
+  trong container tự dùng `http://qdrant:6333` nên bạn không cần sửa dòng này.
 
 ## 3. Chạy lần đầu
 
@@ -75,52 +75,67 @@ docker compose up -d --build
 
 Lệnh này:
 
-1. Build image cho app (lần đầu mất vài phút do tải package Python).
+1. Build image dùng chung cho api/streamlit/worker (lần đầu mất vài phút
+   do tải package Python).
 2. Tải image Qdrant `qdrant/qdrant:v1.11.3`.
-3. Khởi động 2 container: `agentrag-app` và `agentrag-qdrant`.
-4. App đợi Qdrant sẵn sàng rồi tự train knowledge mẫu trong
-   `data/knowledge/` (vì Qdrant đang trống).
+3. Khởi động 4 container: `agentrag-streamlit` (giao diện :8501),
+   `agentrag-api` (FastAPI :8000), `agentrag-worker` (tự đồng bộ
+   knowledge) và `agentrag-qdrant` (vector DB :6333).
+4. Api đợi Qdrant sẵn sàng rồi tự train knowledge trong
+   `data/knowledge/` (vì Qdrant đang trống). Worker quét thư mục mỗi
+   30 giây: file mới/sửa/xóa là tự train/dọn vector.
 
 Theo dõi log lần đầu chạy:
 
 ```bash
-docker compose logs -f app
+docker compose logs -f api
 ```
 
 Thấy dòng `Indexed ... chunks into home_knowledge` và
-`You can now view your Streamlit app in your browser` là xong.
+`Application startup complete` là xong.
 Bấm `Ctrl+C` để thoát xem log (container vẫn chạy nền).
+
+> **Nâng cấp từ bản cũ** (chỉ có container `app`): giải nén bản mới đè
+> lên, giữ lại `.env` và `data/`, chạy `docker compose up -d --build`.
+> Knowledge đã train trong Qdrant giữ nguyên. Lệnh
+> `docker compose exec app ...` từ nay đổi thành
+> `docker compose exec api ...`.
 
 ## 4. Kiểm tra
 
 | Kiểm tra | Cách làm | Kết quả đạt |
 |---|---|---|
-| Container đang chạy | `docker compose ps` | Cả 2 service `running` (app `healthy` sau ~40 giây) |
-| App | Mở http://localhost:8501 | Thấy giao diện Home RAG Assistant |
+| Container đang chạy | `docker compose ps` | Cả 4 service `running` (api/streamlit `healthy` sau ~40 giây) |
+| Giao diện | Mở http://localhost:8501 | Thấy giao diện Home RAG Assistant, sidebar báo "API + Qdrant OK" |
+| API | Mở http://localhost:8000/docs | Thấy tài liệu API; `GET /api/health` trả `qdrant_ok: true` |
 | Qdrant | Mở http://localhost:6333/dashboard | Thấy collection `home_knowledge` với số point > 0 |
-| Chat | Hỏi: "Tóm tắt project cá nhân hiện tại của tôi." | Trả lời đúng nội dung trong `data/knowledge/00_personal_project/` |
+| Chat | Hỏi: "Tóm tắt project cá nhân hiện tại của tôi." | Trả lời streaming từng token, đúng nội dung trong `data/knowledge/00_personal_project/`, kèm nguồn |
+| Worker | Thả 1 file `.md` mới vào `data/knowledge/`, đợi ~30 giây | `docker compose logs worker` thấy dòng "Đã train ...", trang Knowledge thấy file đã train |
 
 ## 5. Các lệnh vận hành hàng ngày
 
 ```bash
 docker compose up -d              # khởi động lại sau khi tắt máy
-docker compose down               # dừng (giữ nguyên dữ liệu Qdrant)
+docker compose down               # dừng (giữ nguyên dữ liệu Qdrant + SQLite)
 docker compose down -v            # dừng + XÓA dữ liệu Qdrant (train lại từ đầu)
-docker compose logs -f app        # xem log app
+docker compose logs -f api        # xem log backend API
+docker compose logs -f worker     # xem log worker tự train knowledge
+docker compose logs -f streamlit  # xem log giao diện
 docker compose logs -f qdrant     # xem log Qdrant
-docker compose restart app        # khởi động lại riêng app
-docker compose up -d --build app  # build lại app sau khi sửa code
-docker compose exec app python src/ingest.py   # train lại toàn bộ knowledge
+docker compose restart api        # khởi động lại riêng api
+docker compose up -d --build      # build lại sau khi sửa code
+docker compose exec api python src/ingest.py   # train lại toàn bộ knowledge
 ```
 
 ## 6. Cập nhật code / cấu hình
 
-- **Sửa code trong `src/`:** chạy `docker compose up -d --build app`
+- **Sửa code trong `src/`:** chạy `docker compose up -d --build`
   để build lại image. (Code được copy vào image lúc build, không mount
   trực tiếp, nên sửa code xong phải build lại.)
-- **Sửa file knowledge trong `data/`:** không cần build lại. Thư mục
-  `data` được mount trực tiếp vào container; sửa file xong chỉ cần train
-  lại file đó (trong UI trang Quản lý Knowledge, hoặc lệnh ingest).
+- **Sửa file knowledge trong `data/`:** không cần làm gì thêm. Worker
+  quét thư mục mỗi 30 giây và tự train lại file đã sửa (kể cả file
+  PDF/DOCX mới thả vào). Muốn train ngay lập tức thì bấm **Train lại**
+  trong trang Knowledge.
 - **Sửa `.env`:** chạy `docker compose up -d` để container nhận biến mới
   (Compose đọc `.env` lúc tạo container). Đổi embedding model thì nhớ
   train lại toàn bộ.
@@ -171,15 +186,15 @@ sai key — sai key sẽ báo `Incorrect API key`). Kiểm tra từng bước:
 
 ```bash
 # 1. Xem log app: có dòng "ingest lan dau that bai" không?
-docker compose logs app
+docker compose logs api
 
 # 2. Kiểm tra DNS trong container (phải in ra 1 địa chỉ IP)
-docker compose exec app python -c "import socket; print(socket.gethostbyname('api.openai.com'))"
+docker compose exec api python -c "import socket; print(socket.gethostbyname('api.openai.com'))"
 
 # 3. Kiểm tra HTTPS trong container: nếu báo lỗi 401 là TỐT (đã nối
 # được, chỉ thiếu key trong request thử); nếu báo URLError/timeout là
 # container chưa ra được mạng
-docker compose exec app python -c "import urllib.request; urllib.request.urlopen('https://api.openai.com/v1/models', timeout=10)"
+docker compose exec api python -c "import urllib.request; urllib.request.urlopen('https://api.openai.com/v1/models', timeout=10)"
 ```
 
 So sánh với máy host (PowerShell):
@@ -194,7 +209,7 @@ curl.exe https://api.openai.com/v1/models
 - Cả hai đều không nối được: mạng của bạn đang chặn `api.openai.com`,
   thử mạng khác hoặc VPN.
 - Nối được rồi thì train lại knowledge:
-  `docker compose exec app python src/ingest.py`, rồi hỏi lại trong chat.
+  `docker compose exec api python src/ingest.py`, rồi hỏi lại trong chat.
 
 ### Chat báo `400 ... Vector dimension error: expected dim: 1536, got 768`
 
@@ -204,7 +219,7 @@ nomic-embed-text 768 chiều). Bản mới tự phát hiện và train lại khi
 model. Với bản cũ, train lại bằng tay 1 lần:
 
 ```bash
-docker compose exec app python src/ingest.py
+docker compose exec api python src/ingest.py
 ```
 
 ### Chat báo `400 ... 'temperature' does not support 0.2 with this model`
@@ -221,7 +236,31 @@ healthcheck này (app tự đợi Qdrant trong entrypoint). Cập nhật
 `docker-compose.yml` mới rồi chạy `docker compose up -d` để tạo lại
 container Qdrant (dữ liệu trong volume giữ nguyên).
 
-### `docker compose up` báo port `8501` / `6333` đã bị chiếm
+### Giao diện báo `Không nối được API tại http://api:8000`
+
+Container `api` chưa chạy hoặc đang lỗi. Kiểm tra:
+
+```bash
+docker compose ps            # api có running/healthy không?
+docker compose logs api      # xem lỗi khởi động của backend
+```
+
+Nguyên nhân thường gặp: `.env` sai định dạng khiến api không start,
+hoặc port 8000 bị chiếm. Sửa xong chạy `docker compose up -d`.
+
+### Thả file vào `data/knowledge/` mà chưa thấy train
+
+Worker quét mỗi `WORKER_SCAN_SECONDS` giây (mặc định 30). Đợi hết 1
+chu kỳ rồi xem `docker compose logs worker`: phải thấy dòng
+`Đã train data/knowledge/...`. Nếu không thấy:
+
+- Kiểm tra worker còn chạy: `docker compose ps`.
+- File phải có đuôi `.md/.txt/.csv/.pdf/.docx` và nằm trong
+  `data/knowledge/` (kể cả thư mục con).
+- PDF bị khóa mật khẩu hoặc file hỏng: log worker sẽ ghi lỗi train
+  kèm tên file.
+
+### `docker compose up` báo port `8501` / `8000` / `6333` đã bị chiếm
 
 Đã có chương trình khác dùng port đó. Tìm và tắt chương trình đó, hoặc đổi
 port phía host trong `docker-compose.yml`, ví dụ `"8502:8501"`, rồi chạy
@@ -315,7 +354,7 @@ docker compose up -d
 
 Lần đầu chuyển sang Ollama, collection Qdrant sẽ được tạo lại (vector
 embedding của Ollama khác kích thước của OpenAI) và entrypoint tự train
-lại knowledge. Xem log để xác nhận: `docker compose logs app`.
+lại knowledge. Xem log để xác nhận: `docker compose logs api`.
 
 ### 8.4. Dùng lai: chat OpenAI + embedding Ollama (hoặc ngược lại)
 
@@ -329,11 +368,11 @@ EMBEDDING_PROVIDER=ollama
 Kiểm tra từ trong container (phải trả về 200):
 
 ```bash
-docker compose exec app python -c "import urllib.request; print(urllib.request.urlopen('http://host.docker.internal:11434/api/tags', timeout=5).status)"
+docker compose exec api python -c "import urllib.request; print(urllib.request.urlopen('http://host.docker.internal:11434/api/tags', timeout=5).status)"
 ```
 
 - Báo lỗi kết nối: kiểm tra lại bước 8.2 (Ollama đã restart sau khi đặt
   `OLLAMA_HOST` chưa), và Windows Firewall có chặn port 11434 từ mạng
   WSL không.
-- Báo 200 mà chat vẫn lỗi: xem log app (`docker compose logs app`), có
+- Báo 200 mà chat vẫn lỗi: xem log app (`docker compose logs api`), có
   thể model chưa được pull (lỗi `model ... not found`).

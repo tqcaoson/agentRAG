@@ -24,6 +24,7 @@ try:
         get_collection_info,
         search_similar,
     )
+    from .request_context import get_llm_overrides, record_usage
 except ImportError:  # pragma: no cover - fallback for direct script execution
     from ingest import build_index, embed_texts
     from model_provider import (
@@ -39,6 +40,7 @@ except ImportError:  # pragma: no cover - fallback for direct script execution
         get_collection_info,
         search_similar,
     )
+    from request_context import get_llm_overrides, record_usage
 
 load_dotenv()
 
@@ -198,32 +200,63 @@ def _trim_conversation(conversation_history, max_messages: int = 10, max_chars: 
 
 
 def _create_chat_completion(client, request: dict):
-    """Gọi chat completions, tự bỏ temperature nếu model không hỗ trợ.
+    """Gọi chat completions, tự bỏ tham số model không hỗ trợ.
 
     Một số model mới (vd reasoning model như gpt-6-luna) chỉ chấp nhận
-    temperature mặc định (=1) và báo 400 khi nhận temperature khác. Khi
-    đó thử lại 1 lần không có temperature; lỗi 400 khác thì giữ nguyên.
+    temperature mặc định (=1) và báo 400 khi nhận temperature khác; một
+    số endpoint không nhận stream_options. Khi API báo 400 về tham số
+    nào thì lược bỏ đúng tham số đó rồi thử lại (tối đa 3 lần); lỗi 400
+    khác thì giữ nguyên.
     """
-    try:
-        return client.chat.completions.create(**request)
-    except BadRequestError as exc:
-        if "temperature" not in str(exc).lower() or "temperature" not in request:
-            raise
-        retry_request = {k: v for k, v in request.items() if k != "temperature"}
-        return client.chat.completions.create(**retry_request)
+    current = dict(request)
+    last_exc: BadRequestError | None = None
+    for _ in range(3):
+        try:
+            return client.chat.completions.create(**current)
+        except BadRequestError as exc:
+            last_exc = exc
+            message = str(exc).lower()
+            changed = False
+            for param in ("temperature", "stream_options"):
+                if param in message and param in current:
+                    current.pop(param)
+                    changed = True
+            if not changed:
+                raise
+    raise last_exc
 
 
-def generate_text(
-    prompt: str,
-    system_prompt: str,
-    temperature: float = 0.4,
-    conversation_history=None,
-    response_format: dict | None = None,
-) -> str:
-    provider = get_provider("chat")
-    client = get_client(provider)
+def _chat_target() -> tuple[str, str]:
+    """(provider, model) cho chat, ưu tiên override của bot nếu có."""
+    overrides = get_llm_overrides()
+    provider = overrides.get("provider") or get_provider("chat")
+    model = overrides.get("chat_model") or get_model("chat", provider)
+    return provider, model
+
+
+def _usage_dict(provider: str, model: str, usage) -> dict:
+    prompt_tokens = getattr(usage, "prompt_tokens", None) if usage else None
+    completion_tokens = (
+        getattr(usage, "completion_tokens", None) if usage else None
+    )
+    record_usage("chat", provider, model, prompt_tokens, completion_tokens)
+    total = None
+    if prompt_tokens is not None or completion_tokens is not None:
+        total = (prompt_tokens or 0) + (completion_tokens or 0)
+    return {
+        "provider": provider,
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total,
+    }
+
+
+def _build_chat_request(prompt, system_prompt, temperature,
+                        conversation_history, response_format):
+    provider, model = _chat_target()
     request = {
-        "model": get_model("chat", provider),
+        "model": model,
         "temperature": temperature,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -233,29 +266,118 @@ def generate_text(
     }
     if response_format:
         request["response_format"] = response_format
+    return provider, model, request
+
+
+def generate_text_with_usage(
+    prompt: str,
+    system_prompt: str,
+    temperature: float = 0.4,
+    conversation_history=None,
+    response_format: dict | None = None,
+) -> tuple[str, dict]:
+    """Như generate_text nhưng trả thêm usage (token, provider, model)."""
+    provider, model, request = _build_chat_request(
+        prompt, system_prompt, temperature, conversation_history, response_format
+    )
+    client = get_client(provider)
     try:
         response = _create_chat_completion(client, request)
     except APIConnectionError as exc:
         # SDK chỉ báo "Connection error." nên thêm hướng dẫn cụ thể.
         raise RuntimeError(connection_error_hint(provider)) from exc
-    return response.choices[0].message.content or ""
+    text = response.choices[0].message.content or ""
+    return text, _usage_dict(provider, model, getattr(response, "usage", None))
 
 
-def answer_query(
-    query: str,
-    system_prompt: str | None = None,
-    top_k: int = DEFAULT_TOP_K,
+def generate_text(
+    prompt: str,
+    system_prompt: str,
+    temperature: float = 0.4,
+    conversation_history=None,
+    response_format: dict | None = None,
+) -> str:
+    text, _usage = generate_text_with_usage(
+        prompt,
+        system_prompt,
+        temperature=temperature,
+        conversation_history=conversation_history,
+        response_format=response_format,
+    )
+    return text
+
+
+def stream_text(
+    prompt: str,
+    system_prompt: str,
+    temperature: float = 0.4,
     conversation_history=None,
 ):
+    """Stream câu trả lời từng đoạn text (generator).
+
+    Usage được ghi vào collector của request khi stream kết thúc
+    (chunk cuối chứa usage nếu provider hỗ trợ stream_options).
+    """
+    provider, model, request = _build_chat_request(
+        prompt, system_prompt, temperature, conversation_history, None
+    )
+    request["stream"] = True
+    request["stream_options"] = {"include_usage": True}
+    client = get_client(provider)
+    try:
+        stream = _create_chat_completion(client, request)
+    except APIConnectionError as exc:
+        raise RuntimeError(connection_error_hint(provider)) from exc
+
+    usage = None
+    try:
+        for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                usage = chunk.usage
+            if not chunk.choices:
+                continue
+            delta = chunk.choices[0].delta
+            content = getattr(delta, "content", None)
+            if content:
+                yield content
+    except APIConnectionError as exc:
+        raise RuntimeError(connection_error_hint(provider)) from exc
+    finally:
+        _usage_dict(provider, model, usage)
+
+
+_RAG_GROUNDING_INSTRUCTION = (
+    "Use retrieved context when it helps, but do not limit yourself to it. "
+    "If the context is missing or insufficient, answer from your own knowledge and clearly state that the answer is not fully grounded in the current knowledge base. "
+    "Be concise, practical, and use markdown where helpful."
+)
+
+_DEFAULT_SYSTEM_PROMPT = (
+    "You are a personal RAG assistant. " + _RAG_GROUNDING_INSTRUCTION
+)
+
+
+def _prepare_answer(query: str, system_prompt: str | None,
+                    top_k: int, temperature: float | None):
+    """Chuẩn bị (system_message, user_message, sources, temperature)
+    cho 1 lượt trả lời RAG. system_prompt là persona của bot (nếu có),
+    được ghép với hướng dẫn grounding thay vì thay thế hoàn toàn."""
     rag_enabled = os.getenv("RAG_ENABLED", "true").strip().lower() in {"1", "true", "yes", "on"}
     contexts = retrieve_context(query, top_k=top_k) if rag_enabled else []
     context_text = format_context(contexts)
+    sources = [
+        {
+            "source": context["source"],
+            "chunk_index": context["chunk_index"],
+            "score": round(context.get("semantic_score", 0.0), 4),
+        }
+        for context in contexts
+    ]
 
-    system_message = system_prompt or (
-        "You are a personal RAG assistant. Use retrieved context when it helps, but do not limit yourself to it. "
-        "If the context is missing or insufficient, answer from your own knowledge and clearly state that the answer is not fully grounded in the current knowledge base. "
-        "Be concise, practical, and use markdown where helpful."
-    )
+    if system_prompt and system_prompt.strip():
+        system_message = system_prompt.strip() + "\n\n" + _RAG_GROUNDING_INSTRUCTION
+    else:
+        system_message = _DEFAULT_SYSTEM_PROMPT
 
     if context_text:
         user_message = f"Context:\n{context_text}\n\nQuestion:\n{query}"
@@ -268,12 +390,69 @@ def answer_query(
     else:
         user_message = query
 
-    return generate_text(
+    if temperature is None:
+        temperature = get_llm_overrides().get("temperature")
+    if temperature is None:
+        temperature = 0.2
+
+    return system_message, user_message, sources, temperature
+
+
+def answer_query_detailed(
+    query: str,
+    system_prompt: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    conversation_history=None,
+    temperature: float | None = None,
+) -> dict:
+    """Trả lời RAG kèm sources + usage, cho API dùng."""
+    system_message, user_message, sources, temperature = _prepare_answer(
+        query, system_prompt, top_k, temperature
+    )
+    answer, usage = generate_text_with_usage(
         user_message,
         system_message,
-        temperature=0.2,
+        temperature=temperature,
         conversation_history=conversation_history,
     )
+    return {"answer": answer, "sources": sources, "usage": usage}
+
+
+def answer_query_stream(
+    query: str,
+    system_prompt: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    conversation_history=None,
+    temperature: float | None = None,
+):
+    """Stream câu trả lời RAG. Yield dict sự kiện:
+    {"type": "sources", "sources": [...]} rồi nhiều
+    {"type": "token", "content": "..."}."""
+    system_message, user_message, sources, temperature = _prepare_answer(
+        query, system_prompt, top_k, temperature
+    )
+    yield {"type": "sources", "sources": sources}
+    for token in stream_text(
+        user_message,
+        system_message,
+        temperature=temperature,
+        conversation_history=conversation_history,
+    ):
+        yield {"type": "token", "content": token}
+
+
+def answer_query(
+    query: str,
+    system_prompt: str | None = None,
+    top_k: int = DEFAULT_TOP_K,
+    conversation_history=None,
+):
+    return answer_query_detailed(
+        query,
+        system_prompt=system_prompt,
+        top_k=top_k,
+        conversation_history=conversation_history,
+    )["answer"]
 
 
 if __name__ == "__main__":

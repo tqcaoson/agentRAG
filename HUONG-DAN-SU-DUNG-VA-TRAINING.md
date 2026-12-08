@@ -5,33 +5,43 @@ và app đang chạy tại http://localhost:8501.
 
 ## 1. Tổng quan giao diện
 
-Sidebar bên trái có 2 trang, chuyển qua lại bằng nút radio:
+Sidebar bên trái có 4 trang, chuyển qua lại bằng nút radio:
 
-- **💬 Chat** — hỏi đáp, tạo file/ảnh/Excel, thêm tài liệu mới.
-- **📚 Quản lý Knowledge** — xem, sửa, xóa tài liệu đã train.
+- **💬 Chat** — hỏi đáp streaming, tạo file/ảnh/Excel, đính kèm tài liệu.
+- **📚 Knowledge** — xem, sửa, xóa, upload tài liệu đã train; xem job của worker.
+- **🤖 Bots** — cấu hình bot/persona (system prompt, provider, model).
+- **📊 Admin** — thống kê usage (token, chi phí, độ trễ) bằng DuckDB.
+
+Sidebar còn có: trạng thái API + Qdrant, ô chọn **bot đang dùng**, nút
+**➕ Chat mới** và **lịch sử chat** (lưu trong SQLite, tắt mở lại vẫn còn).
 
 ## 2. Chat
 
 ### 2.1. Hỏi đáp từ knowledge
 
-Gõ câu hỏi vào ô Prompt rồi bấm **Send**. Ví dụ:
+Gõ câu hỏi vào ô chat ở cuối trang rồi Enter. Ví dụ:
 
 - "Tóm tắt project cá nhân hiện tại của tôi."
 - "Tôi đã học được gì về RAG?"
 - "Liệt kê các việc cần làm còn chưa xong."
 
-App sẽ tìm chunk liên quan trong Qdrant, rerank bằng BM25 + MMR rồi đưa
-vào OpenAI để trả lời. Nếu knowledge không có thông tin, app vẫn trả lời
+Hệ thống tìm chunk liên quan trong Qdrant, rerank bằng BM25 + MMR rồi
+đưa vào LLM để trả lời **streaming từng token** (chữ hiện dần như
+ChatGPT). Dưới câu trả lời có mục **📎 Nguồn tham khảo** liệt kê file +
+chunk đã dùng. Nếu knowledge không có thông tin, hệ thống vẫn trả lời
 bằng kiến thức chung của model và nói rõ là không dựa trên tài liệu local.
 
-Sidebar có sẵn 3 quick prompt (Project summary, Learning summary,
-Weekly plan): bấm vào để điền sẵn câu hỏi, rồi bấm Send.
+### 2.2. Ngữ cảnh hội thoại và lịch sử chat
 
-### 2.2. Ngữ cảnh hội thoại
+Mỗi cuộc trò chuyện được lưu vào SQLite (`storage/agentrag.db`). Bấm vào
+1 mục trong **Lịch sử chat** ở sidebar để mở lại, bấm 🗑 để xóa. Trong
+cùng 1 cuộc trò chuyện, hệ thống nhớ tối đa 10 lượt gần nhất làm ngữ
+cảnh, nên hỏi tiếp kiểu "nói rõ hơn phần rủi ro đi" vẫn hiểu. Bấm
+**➕ Chat mới** để bắt đầu cuộc trò chuyện mới (cuộc cũ vẫn còn trong
+lịch sử).
 
-App nhớ tối đa 10 lượt user/assistant gần nhất (tối đa 12.000 ký tự)
-trong cùng 1 phiên trình duyệt, nên bạn có thể hỏi tiếp kiểu "nói rõ hơn
-phần rủi ro đi". Bấm **🗑 Clear chat** để xóa toàn bộ context.
+Bot được chọn ở sidebar áp dụng cho cuộc trò chuyện mới. Đổi bot giữa
+chừng sẽ bắt đầu chat mới với bot đó.
 
 ### 2.3. Tạo file, ảnh, Excel
 
@@ -42,42 +52,43 @@ phần rủi ro đi". Bấm **🗑 Clear chat** để xóa toàn bộ context.
 | Tạo ảnh PNG | `tạo ảnh robot trong vườn` |
 | Tạo Excel | `tạo file plan.xlsx gồm kế hoạch 7 ngày` |
 
-Sau khi tạo xong, app hiện nút **Download** để tải file về. Ảnh tạo bằng
-OpenAI Images API nên vẫn cần `OPENAI_API_KEY` dù chat đang dùng Ollama.
+Sau khi tạo xong, app hiện nút **⬇️ Tải file** để tải về (ảnh xem trước
+ngay trong chat). File đã tạo cũng được lưu ở `storage/artifacts/` trên
+máy host. Ảnh tạo bằng OpenAI Images API nên vẫn cần `OPENAI_API_KEY`
+dù chat đang dùng Ollama.
 
 ### 2.4. Đính kèm file khi chat
 
-Ở khung soạn tin có mục **Attach files**: chọn file rồi bấm Send, file sẽ
-được lưu vào `data/knowledge/uploads/` và train ngay trước khi trả lời.
-Hữu ích khi muốn hỏi về 1 tài liệu mới mà không cần qua trang quản lý.
+Phía trên ô chat có mục **Đính kèm file vào knowledge**: chọn file
+(`.md/.txt/.csv/.pdf/.docx`) rồi gửi câu hỏi, file sẽ được lưu vào
+`data/knowledge/uploads/` và train ngay trước khi trả lời. Hữu ích khi
+muốn hỏi về 1 tài liệu mới mà không cần qua trang quản lý.
 
 ## 3. Training — nạp knowledge mới
 
-Knowledge là các file `.md`, `.txt`, `.csv` trong `data/knowledge/`.
-Có 3 cách thêm:
+Knowledge là các file `.md`, `.txt`, `.csv`, `.pdf`, `.docx` trong
+`data/knowledge/`. Có 3 cách thêm:
 
-### Cách 1 — Upload trong UI (nhanh nhất)
+### Cách 1 — Thả file vào thư mục (worker tự train)
 
-Sidebar → **Add documents** → **Upload files** → chọn file → **Upload &
-Ingest**. File được lưu vào `data/knowledge/uploads/` và train ngay.
+Copy file vào `data/knowledge/` (thư mục có sẵn hoặc thư mục mới tùy ý).
+**Worker tự phát hiện và train** trong vòng 30 giây
+(`WORKER_SCAN_SECONDS`), không cần bấm gì thêm. Sửa file thì tự train
+lại, xóa file thì tự dọn vector. Xem log bằng `docker compose logs worker`.
 
-### Cách 2 — Tạo file trực tiếp trong UI
+### Cách 2 — Upload trong UI
 
-Sidebar → **Create knowledge file** → chọn thư mục, nhập tên file
-(vd `note.md`) và nội dung → **Create & Ingest**.
+Trang **📚 Knowledge** → mục **Upload tài liệu** → chọn thư mục đích,
+chọn file → **⬆️ Upload và train**. File trùng tên sẽ ghi đè và train lại.
 
-### Cách 3 — Copy file vào thư mục rồi train
+### Cách 3 — Tạo file text trực tiếp trong UI
 
-Copy file vào `data/knowledge/` (thư mục có sẵn hoặc thư mục mới tùy ý),
-rồi train 1 trong 2 cách:
+Trang **📚 Knowledge** → **✏️ Tạo tài liệu text mới** → nhập thư mục,
+tên file (vd `note.md`) và nội dung → **Tạo và train**.
 
-- Trong UI: trang **Quản lý Knowledge** → file mới hiện trạng thái
-  ⏳ **Chưa train** → bấm **🔄 Train lại** ở file đó (hoặc **Train lại
-  toàn bộ**).
-- Bằng lệnh: `docker compose exec app python src/ingest.py`
-
-**Lưu ý:** chỉ copy file vào thư mục thôi thì chat chưa dùng được — phải
-train thì vector mới vào Qdrant. Đây là bước nhiều người quên nhất.
+Muốn train lại thủ công: bấm **🔄 Train lại** ở từng file trong trang
+Knowledge, **Train lại toàn bộ** (chạy nền qua job queue), hoặc bằng lệnh
+`docker compose exec api python src/ingest.py`.
 
 ### Training hoạt động thế nào
 
@@ -96,37 +107,38 @@ thước khác và xóa collection cũ rồi tạo lại khi bạn chạy ingest
 
 ## 4. Quản lý Knowledge đã train
 
-Mở trang **📚 Quản lý Knowledge** ở sidebar.
+Mở trang **📚 Knowledge** ở sidebar.
 
 ### 4.1. Tổng quan
 
-Đầu trang hiện trạng thái Qdrant (đang chạy hay mất kết nối), tên
-collection, kích thước vector, model embedding đang dùng, và 4 con số:
+Đầu trang hiện các chỉ số: trạng thái Qdrant, tổng chunk đã train, số
+file trên đĩa, số file đã train, số vector rác, kèm tên collection,
+model embedding và kích thước vector đang dùng.
 
-- **Tài liệu trên đĩa** — số file trong `data/knowledge/`.
-- **Tài liệu đã train** — số file đã có vector trong Qdrant.
-- **Tổng vector (chunk)** — tổng số chunk trong Qdrant.
-- **Vector rác** — chunk của file đã bị xóa khỏi đĩa nhưng vector còn sót.
+Cuối trang có mục **Jobs gần đây (worker)**: các việc nền worker đã chạy
+(train lại toàn bộ, dọn vector rác...) với trạng thái
+pending/running/done/failed và kết quả.
 
 ### 4.2. Xem tài liệu
 
-Mỗi tài liệu hiện 1 dòng: đường dẫn, số chunk, dung lượng, ngày sửa,
-trạng thái (✅ Đã train / ⏳ Chưa train / ❓ Không rõ). Bấm vào để mở rộng:
+Mỗi tài liệu hiện 1 dòng: tên file, trạng thái (✅ đã train /
+⚠️ chưa train / ❓ không rõ), số chunk, dung lượng, ngày sửa. Bấm vào
+để mở rộng, rồi **👁 Xem nội dung**:
 
-- **Xem chunk đã train:** mở mục con để xem từng chunk (nội dung + độ
-  dài). Đây là cách kiểm tra file đã được cắt/embedding đúng ý chưa.
-- **Lọc:** ô tìm theo tên file và dropdown lọc theo thư mục, tiện khi
-  knowledge đã nhiều.
+- File `.md/.txt/.csv`: xem và sửa trực tiếp trong ô text.
+- File `.pdf/.docx`: xem nội dung text đã trích xuất (chỉ xem). Muốn
+  sửa thì upload file mới cùng tên để thay thế.
+- Tick **Xem chunks** để xem từng chunk đã train (và xóa từng chunk).
+  Đây là cách kiểm tra file đã được cắt/embedding đúng ý chưa.
 
 ### 4.3. Sửa tài liệu
 
-Bấm **✏️ Sửa** → sửa nội dung trong ô text → **💾 Lưu & train lại**.
-App ghi đè file gốc, xóa toàn bộ vector cũ của file đó rồi embed lại từ
-nội dung mới — nên câu trả lời sau đó dùng ngay nội dung mới, không còn
-dính nội dung cũ.
+Với file text: mở **👁 Xem nội dung** → sửa trong ô text →
+**💾 Lưu và train lại**. Hệ thống ghi đè file gốc, xóa vector cũ của
+file đó rồi embed lại từ nội dung mới.
 
-Mẹo: nếu sửa file trực tiếp bằng trình soạn thảo bên ngoài (VS Code...),
-vào đây bấm **🔄 Train lại** ở file đó để đồng bộ vector.
+Mẹo: sửa file trực tiếp bằng trình soạn thảo bên ngoài (VS Code...)
+cũng được — worker tự phát hiện và train lại trong vòng 30 giây.
 
 ### 4.4. Xóa tài liệu
 
@@ -140,51 +152,94 @@ chunk đó sẽ xuất hiện lại (vì nội dung gốc vẫn còn).
 
 ### 4.5. Dọn vector rác
 
-Vector rác sinh ra khi bạn xóa file trực tiếp ngoài thư mục `data/`
-(bằng File Explorer / `rm`) mà không qua UI: file mất nhưng vector còn,
-nên chat vẫn có thể trả lời từ nội dung của file đã xóa. Bấm
-**🧹 Dọn vector rác** để xóa các vector này. Con số vector rác hiện ngay
-ở đầu trang để bạn biết khi nào cần dọn.
+Vector rác là chunk của file không còn trên đĩa. Worker tự dọn khi phát
+hiện file bị xóa, nên thường không cần can thiệp. Nếu vẫn còn (vd xóa
+file lúc hệ thống đang tắt và trạng thái bị lệch), bấm
+**🧹 Dọn vector rác** ở mục Thao tác toàn cục.
 
 ### 4.6. Train lại toàn bộ
 
-Nút **🔄 Train lại toàn bộ** xóa sạch collection rồi embed lại mọi file.
-Dùng khi:
+Nút **🔄 Train lại toàn bộ** đẩy 1 job vào hàng đợi, worker xóa sạch
+collection rồi embed lại mọi file ở nền (xem tiến độ ở mục Jobs). Dùng khi:
 
 - Đổi embedding model/provider.
 - Đổi `RAG_CHUNK_SIZE` / `RAG_CHUNK_OVERLAP`.
 - Nghi ngờ index bị lệch sau nhiều lần sửa/xóa.
-- Vừa copy nhiều file mới vào `data/` cùng lúc.
 
-Việc này tốn phí embedding OpenAI theo tổng dung lượng knowledge, nên
-chỉ làm khi cần; sửa 1 file thì chỉ train lại file đó.
+Việc này tốn phí embedding theo tổng dung lượng knowledge, nên chỉ làm
+khi cần; sửa 1 file thì worker tự train lại đúng file đó.
 
 ### 4.7. Xóa toàn bộ vector (vùng nguy hiểm)
 
-Cuối trang có mục **Xóa toàn bộ vector đã train**: xóa sạch collection
-Qdrant, file gốc giữ nguyên. Dùng khi muốn làm sạch index hoàn toàn rồi
-train lại sau. Sau khi xóa, chat vẫn chạy nhưng không còn context nào
-(app sẽ tự train lại ở câu hỏi đầu tiên nếu `RAG_ENABLED=true`).
+Nút **🗑 Xóa toàn bộ vector**: xóa sạch collection Qdrant, file gốc giữ
+nguyên. Worker sẽ tự train lại mọi file ở lần quét kế tiếp (trong vòng
+30 giây), nên đây là cách "làm sạch index" an toàn.
 
-## 5. Qdrant Dashboard
+## 5. Bots — nhiều persona, nhiều model
+
+Trang **🤖 Bots** quản lý các bot. Mỗi bot có:
+
+- **System prompt**: persona riêng, vd "Bạn là giáo viên tiếng Nhật,
+  giải thích ngắn gọn kèm ví dụ". Persona được ghép với hướng dẫn dùng
+  knowledge, không thay thế.
+- **Provider / chat model**: để trống = dùng `.env`. Đặt riêng được, vd
+  1 bot dùng OpenAI `gpt-4o-mini`, 1 bot dùng Ollama `llama3.2:1b`
+  chạy local. (Embedding vẫn dùng chung cấu hình hệ thống để không lệch
+  vector trong Qdrant.)
+- **Temperature**: độ "sáng tạo" riêng cho bot, hoặc để mặc định.
+
+Bot ⭐ mặc định là bot dùng khi bạn chưa chọn bot nào. Chọn bot ở
+sidebar trang Chat trước khi bắt đầu cuộc trò chuyện mới.
+
+## 6. Admin — thống kê usage
+
+Trang **📊 Admin** dùng DuckDB phân tích usage logs: mỗi lượt chat,
+embedding, tạo ảnh đều được ghi lại (model, token, độ trễ). Trang này
+hiện:
+
+- Tổng lượt chat, tổng token, chi phí ước tính, độ trễ trung bình.
+- Biểu đồ token/lượt chat theo ngày; bảng theo model và theo bot.
+- Bảng usage gần đây để tra cứu từng lượt gọi.
+
+Chi phí chỉ ước tính cho model có giá trong bảng giá
+(`src/analytics.py`); model Ollama local và model chưa có giá sẽ để
+trống thay vì đoán. Muốn cập nhật giá, sửa `PRICE_PER_1M_TOKENS` trong
+file đó rồi build lại.
+
+## 7. API cho nhà phát triển
+
+Backend FastAPI mở tại http://localhost:8000, tài liệu tương tác ở
+http://localhost:8000/docs. Ví dụ gọi chat streaming bằng curl:
+
+```bash
+curl -N -X POST http://localhost:8000/api/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Tôi đang học tới đâu rồi?"}'
+```
+
+Các endpoint chính: `/api/chat`, `/api/chat/stream` (SSE),
+`/api/conversations`, `/api/bots`, `/api/knowledge/*`,
+`/api/admin/usage`, `/api/jobs`, `/api/health`.
+
+## 8. Qdrant Dashboard
 
 Mở http://localhost:6333/dashboard để xem trực tiếp collection
 `home_knowledge`: số point, cấu hình vector, và có thể chạy thử search.
 Đây là công cụ debug hữu ích khi muốn chắc chắn vector đã vào Qdrant.
 
-## 6. Sao lưu và khôi phục
+## 9. Sao lưu và khôi phục
 
-- **File knowledge:** chỉ cần sao lưu thư mục `data/` (copy đi chỗ khác
-  hoặc đưa vào git — trừ `data/knowledge/uploads/` nếu không muốn).
-  Đây là nguồn sự thật; mất Qdrant vẫn train lại được từ đây.
+- **File knowledge:** sao lưu thư mục `data/`. Đây là nguồn sự thật;
+  mất Qdrant vẫn train lại được từ đây.
+- **SQLite** (`storage/agentrag.db`): chứa bots, lịch sử chat, usage
+  logs, jobs. Copy file này là sao lưu xong; khôi phục bằng cách chép
+  đè lại (dừng hệ thống trước khi chép).
+- **File đã tạo** (ảnh/Excel): nằm ở `storage/artifacts/`.
 - **Vector trong Qdrant:** nằm trong Docker volume `qdrant_storage`.
   Không cần sao lưu riêng nếu còn giữ `data/`, vì train lại là có.
-  Nếu vẫn muốn snapshot: Qdrant có API
-  `POST http://localhost:6333/collections/home_knowledge/snapshots`
-  để tạo snapshot, xem tài liệu Qdrant để khôi phục.
 - **`.env`:** giữ key OpenAI cẩn thận, đừng đưa lên git.
 
-## 7. Tinh chỉnh RAG (nâng cao)
+## 10. Tinh chỉnh RAG (nâng cao)
 
 Sửa các biến trong `.env` rồi `docker compose up -d` để áp dụng:
 
@@ -197,35 +252,36 @@ Sửa các biến trong `.env` rồi `docker compose up -d` để áp dụng:
 
 Đổi `RAG_CHUNK_SIZE` / `RAG_CHUNK_OVERLAP` xong phải **train lại toàn
 bộ** thì chunk mới mới có hiệu lực. Đổi `RAG_TOP_K` / `RAG_CANDIDATE_K` /
-`RAG_MMR_LAMBDA` thì chỉ cần restart app, không cần train lại.
+`RAG_MMR_LAMBDA` thì chỉ cần restart api, không cần train lại.
 
-## 8. Câu hỏi thường gặp
+## 11. Câu hỏi thường gặp
 
 **Hỏi: Sửa file xong mà chat vẫn trả lời theo nội dung cũ?**
 
-Đáp: Bạn chưa train lại file đó. Vào Quản lý Knowledge → bấm Train lại
-ở file đó. Sửa bằng nút Sửa trong UI thì đã tự train lại rồi.
+Đáp: Worker quét mỗi 30 giây, đợi hết 1 chu kỳ rồi hỏi lại. Muốn ngay
+lập tức thì vào trang Knowledge → bấm **🔄 Train lại** ở file đó. Sửa
+bằng nút Lưu trong UI thì đã tự train lại rồi.
 
 **Hỏi: Xóa file ngoài File Explorer rồi mà chat vẫn nhắc tới nó?**
 
-Đáp: Vector rác. Vào Quản lý Knowledge → Dọn vector rác. Lần sau xóa
-file bằng nút Xóa trong UI để sạch cả 2 phía.
+Đáp: Đợi worker quét (30 giây) để tự dọn vector. Vẫn còn thì vào trang
+Knowledge → **🧹 Dọn vector rác**.
 
 **Hỏi: Train có tốn phí không?**
 
 Đáp: Có, embedding tính phí theo token qua OpenAI API
 (`text-embedding-3-small` rất rẻ, knowledge cá nhân vài MB chỉ tốn vài
-nghìn đồng). Chat và tạo ảnh tính phí riêng theo model tương ứng.
+nghìn đồng). Chat và tạo ảnh tính phí riêng theo model tương ứng. Xem
+tổng chi phí ước tính ở trang 📊 Admin. Dùng Ollama local thì miễn phí.
 
 **Hỏi: Dùng offline hoàn toàn được không?**
 
-Đáp: Không với cấu hình mặc định, vì chat và embedding gọi OpenAI API
-cần mạng. Nếu muốn offline, chuyển `CHAT_PROVIDER` và
-`EMBEDDING_PROVIDER` sang `ollama` và chạy Ollama local (cần tải model
-`ollama pull llama3.2` và `ollama pull nomic-embed-text`). Tạo ảnh vẫn
-cần OpenAI.
+Đáp: Được, nếu chuyển `CHAT_PROVIDER` và `EMBEDDING_PROVIDER` sang
+`ollama` và chạy Ollama local (xem mục 8 trong hướng dẫn cài đặt). Tạo
+ảnh vẫn cần OpenAI.
 
 **Hỏi: Thêm file PDF / Word được không?**
 
-Đáp: Bản hiện tại chỉ hỗ trợ `.md`, `.txt`, `.csv`. Muốn nạp PDF/Word,
-hãy chuyển thành text/markdown trước rồi thêm như file thường.
+Đáp: Được. Upload trong trang Knowledge, đính kèm khi chat, hoặc thả
+file `.pdf`/`.docx` vào `data/knowledge/` cho worker tự train. PDF
+dạng scan ảnh (không có lớp text) sẽ không trích xuất được nội dung.

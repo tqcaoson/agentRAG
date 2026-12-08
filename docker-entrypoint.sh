@@ -1,14 +1,18 @@
 #!/bin/sh
-# Entrypoint cho container app:
-# 1. Đợi Qdrant sẵn sàng (tối đa 60 giây).
-# 2. Nếu bật AUTO_INGEST_ON_START và Qdrant đang trống -> train knowledge lần đầu.
-# 3. Chạy lệnh chính (Streamlit).
+# Entrypoint dùng chung cho api / worker / streamlit:
+# 1. Đợi Qdrant sẵn sàng (tối đa 60 giây), trừ khi WAIT_FOR_QDRANT=false
+#    (service streamlit không nối thẳng Qdrant nên bỏ qua).
+# 2. Nếu bật AUTO_INGEST_ON_START và Qdrant đang trống -> train
+#    knowledge lần đầu (chỉ service api bật).
+# 3. Chạy lệnh chính của service.
 set -e
 
 QDRANT_URL="${QDRANT_URL:-http://qdrant:6333}"
 
-echo "Dang doi Qdrant tai ${QDRANT_URL} ..."
-python - "$QDRANT_URL" <<'PYEOF'
+case "${WAIT_FOR_QDRANT:-true}" in
+  true|True|TRUE|1|yes|on)
+    echo "Dang doi Qdrant tai ${QDRANT_URL} ..."
+    python - "$QDRANT_URL" <<'PYEOF'
 import sys
 import time
 import urllib.error
@@ -27,10 +31,15 @@ while True:
         break
     except Exception:
         if time.time() >= deadline:
-            print("Canh bao: het 60s van chua noi duoc Qdrant, van tiep tuc khoi dong app.")
+            print("Canh bao: het 60s van chua noi duoc Qdrant, van tiep tuc khoi dong.")
             break
         time.sleep(2)
 PYEOF
+    ;;
+  *)
+    echo "WAIT_FOR_QDRANT=false, bo qua doi Qdrant."
+    ;;
+esac
 
 case "${AUTO_INGEST_ON_START:-true}" in
   true|True|TRUE|1|yes|on)
@@ -45,7 +54,7 @@ case "${AUTO_INGEST_ON_START:-true}" in
       if [ "$attempt" -ge 3 ]; then
         echo "Canh bao: ingest lan dau that bai sau 3 lan thu."
         echo "Nguyen nhan thuong gap: container khong noi duoc OpenAI API (api.openai.com) hoac OPENAI_API_KEY chua dung."
-        echo "App van chay. Kiem tra mang/key roi train lai: docker compose exec app python src/ingest.py"
+        echo "App van chay. Kiem tra mang/key roi train lai: docker compose exec api python src/ingest.py"
         break
       fi
       echo "Ingest that bai (lan $attempt/3), thu lai sau 15 giay ..."

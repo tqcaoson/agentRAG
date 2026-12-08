@@ -1,5 +1,6 @@
 import argparse
 import csv
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -26,6 +27,7 @@ try:
         point_id_for,
         upsert_chunks,
     )
+    from .request_context import record_usage
 except ImportError:  # pragma: no cover - fallback for direct script execution
     from model_provider import (
         connection_error_hint,
@@ -45,12 +47,17 @@ except ImportError:  # pragma: no cover - fallback for direct script execution
         point_id_for,
         upsert_chunks,
     )
+    from request_context import record_usage
 
 load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DATA_DIR = BASE_DIR / "data" / "knowledge"
-SUPPORTED_EXTENSIONS = {".md", ".txt", ".csv"}
+# Định dạng nạp được vào knowledge. TEXT_EXTENSIONS sửa trực tiếp
+# bằng text được; PDF/DOCX chỉ xem nội dung trích xuất, muốn sửa thì
+# thay file mới.
+SUPPORTED_EXTENSIONS = {".md", ".txt", ".csv", ".pdf", ".docx"}
+TEXT_EXTENSIONS = {".md", ".txt", ".csv"}
 DEFAULT_CHUNK_SIZE = int(os.getenv("RAG_CHUNK_SIZE", "1200"))
 DEFAULT_CHUNK_OVERLAP = int(os.getenv("RAG_CHUNK_OVERLAP", "180"))
 
@@ -61,8 +68,65 @@ def iter_files(root: Path):
             yield path
 
 
+def content_hash(path: Path) -> str:
+    """Hash nội dung file, để worker phát hiện file thay đổi."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(65536), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _load_pdf_text(path: Path) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise RuntimeError(
+            "Chưa cài pypdf nên không đọc được PDF. Cài bằng: pip install pypdf"
+        ) from exc
+    try:
+        reader = PdfReader(str(path))
+        if reader.is_encrypted:
+            # Thử mở bằng mật khẩu rỗng (PDF chỉ khóa chỉnh sửa).
+            reader.decrypt("")
+        pages = []
+        for index, page in enumerate(reader.pages, start=1):
+            text = (page.extract_text() or "").strip()
+            if text:
+                pages.append(f"[Trang {index}]\n{text}")
+    except Exception as exc:
+        raise RuntimeError(f"Không đọc được file PDF {path.name}: {exc}") from exc
+    return "\n\n".join(pages)
+
+
+def _load_docx_text(path: Path) -> str:
+    try:
+        from docx import Document
+    except ImportError as exc:
+        raise RuntimeError(
+            "Chưa cài python-docx nên không đọc được DOCX. "
+            "Cài bằng: pip install python-docx"
+        ) from exc
+    try:
+        document = Document(str(path))
+        parts = [p.text.strip() for p in document.paragraphs if p.text.strip()]
+        for table in document.tables:
+            for row in table.rows:
+                cells = [cell.text.strip() for cell in row.cells]
+                if any(cells):
+                    parts.append(" | ".join(cells))
+    except Exception as exc:
+        raise RuntimeError(f"Không đọc được file DOCX {path.name}: {exc}") from exc
+    return "\n\n".join(parts)
+
+
 def load_text(path: Path) -> str:
-    if path.suffix.lower() == ".csv":
+    suffix = path.suffix.lower()
+    if suffix == ".pdf":
+        return _load_pdf_text(path)
+    if suffix == ".docx":
+        return _load_docx_text(path)
+    if suffix == ".csv":
         with path.open("r", encoding="utf-8") as handle:
             rows = list(csv.DictReader(handle))
         lines = []
@@ -159,6 +223,13 @@ def embed_texts(texts: list[str]) -> list[list[float]]:
     except APIConnectionError as exc:
         # SDK chỉ báo "Connection error." nên thêm hướng dẫn cụ thể.
         raise RuntimeError(connection_error_hint(provider)) from exc
+    usage = getattr(response, "usage", None)
+    record_usage(
+        "embedding",
+        provider,
+        embedding_model,
+        prompt_tokens=getattr(usage, "prompt_tokens", None) if usage else None,
+    )
     return [item.embedding for item in response.data]
 
 

@@ -1,4 +1,5 @@
-# AgentRAG — Streamlit app (harness chạy local, LLM dùng OpenAI API)
+# AgentRAG — image dùng chung cho api (FastAPI), streamlit (UI) và
+# worker; docker-compose chọn lệnh chạy cho từng service.
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -22,10 +23,9 @@ COPY docker-entrypoint.sh ./docker-entrypoint.sh
 # vì Linux không tìm thấy trình thông dịch "/bin/sh\r".
 RUN sed -i 's/\r$//' ./docker-entrypoint.sh && chmod +x ./docker-entrypoint.sh
 
-EXPOSE 8501
-
-HEALTHCHECK --interval=30s --timeout=10s --start-period=40s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://localhost:8501/_stcore/health', timeout=5)"
+# 8000: FastAPI backend, 8501: Streamlit UI.
+# Healthcheck đặt trong docker-compose.yml theo từng service.
+EXPOSE 8000 8501
 
 # Gọi qua sh thay vì dựa vào shebang, để entrypoint vẫn chạy được ngay
 # cả khi dòng shebang bị hỏng (vd file có BOM hoặc line ending lạ).
