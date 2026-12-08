@@ -77,6 +77,91 @@ def content_hash(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _normalize_line(text: str) -> str:
+    """Chuẩn hóa dòng để khớp text giữa 2 cách trích xuất PDF."""
+    return re.sub(r"\s+", "", text).lower()
+
+
+def _pdf_heading_sizes(reader) -> dict[str, int]:
+    """Nhận diện dòng tiêu đề trong PDF theo cỡ chữ.
+
+    Trả về {dòng đã chuẩn hóa: cấp heading 1-3}. Nội dung vẫn lấy từ
+    extract_text() thông thường; hàm này chỉ học xem dòng nào là tiêu
+    đề (cỡ chữ lớn hơn chữ thân bài) để gắn breadcrumb khi chunk.
+    Mọi lỗi đều trả về {} để quay về cách đọc cũ, không làm hỏng ingest.
+    """
+    try:
+        # Thu thập (dòng, cỡ chữ) từng trang qua visitor của pypdf.
+        pages_lines: list[list[tuple[str, float]]] = []
+        size_chars: dict[float, int] = {}
+        for page in reader.pages:
+            fragments: list[tuple[str, float]] = []
+
+            def visitor(text, cm, tm, font_dict, font_size):
+                if not text:
+                    return
+                scale = abs(tm[3]) if tm and len(tm) > 3 else 1.0
+                fragments.append((text, round(abs(font_size * scale), 1)))
+
+            page.extract_text(visitor_text=visitor)
+            lines: list[tuple[str, float]] = []
+            current_text, current_size = "", 0.0
+            for text, size in fragments:
+                for position, part in enumerate(text.split("\n")):
+                    if position > 0:
+                        lines.append((current_text, current_size))
+                        current_text, current_size = "", 0.0
+                    if part:
+                        current_text += part
+                        current_size = max(current_size, size)
+            if current_text:
+                lines.append((current_text, current_size))
+            cleaned = [(t.strip(), s) for t, s in lines if t.strip()]
+            pages_lines.append(cleaned)
+            for text, size in cleaned:
+                if size > 0:
+                    size_chars[size] = size_chars.get(size, 0) + len(text)
+
+        if not size_chars:
+            return {}
+        # Cỡ chữ thân bài = cỡ chiếm nhiều ký tự nhất.
+        body_size = max(size_chars, key=size_chars.get)
+        threshold = body_size * 1.15
+
+        candidates: dict[str, float] = {}
+        page_counts: dict[str, int] = {}
+        for lines in pages_lines:
+            seen_on_page = set()
+            for text, size in lines:
+                if size < threshold or not (2 <= len(text) <= 100):
+                    continue
+                key = _normalize_line(text)
+                if not key:
+                    continue
+                candidates[key] = max(candidates.get(key, 0.0), size)
+                if key not in seen_on_page:
+                    page_counts[key] = page_counts.get(key, 0) + 1
+                    seen_on_page.add(key)
+
+        # Dòng lặp lại ở hầu hết các trang là header/footer chạy, không
+        # phải tiêu đề mục.
+        total_pages = max(len(pages_lines), 1)
+        candidates = {
+            key: size
+            for key, size in candidates.items()
+            if total_pages < 4 or page_counts.get(key, 0) <= total_pages // 2
+        }
+        if not candidates:
+            return {}
+
+        # Cỡ chữ càng lớn cấp heading càng cao, tối đa 3 cấp.
+        tiers = sorted(set(candidates.values()), reverse=True)
+        level_of_size = {size: min(index + 1, 3) for index, size in enumerate(tiers)}
+        return {key: level_of_size[size] for key, size in candidates.items()}
+    except Exception:
+        return {}
+
+
 def _load_pdf_text(path: Path) -> str:
     try:
         from pypdf import PdfReader
@@ -89,19 +174,53 @@ def _load_pdf_text(path: Path) -> str:
         if reader.is_encrypted:
             # Thử mở bằng mật khẩu rỗng (PDF chỉ khóa chỉnh sửa).
             reader.decrypt("")
+        heading_levels = _pdf_heading_sizes(reader)
         pages = []
         for index, page in enumerate(reader.pages, start=1):
             text = (page.extract_text() or "").strip()
-            if text:
-                pages.append(f"[Trang {index}]\n{text}")
+            if not text:
+                continue
+            if heading_levels:
+                lines = []
+                for line in text.splitlines():
+                    level = heading_levels.get(_normalize_line(line))
+                    if level and line.strip():
+                        lines.append(f"\n{'#' * level} {line.strip()}\n")
+                    else:
+                        lines.append(line)
+                text = "\n".join(lines)
+            pages.append(f"[Trang {index}]\n{text}")
     except Exception as exc:
         raise RuntimeError(f"Không đọc được file PDF {path.name}: {exc}") from exc
     return "\n\n".join(pages)
 
 
+def _docx_heading_level(paragraph) -> int | None:
+    """Cấp heading từ style của đoạn văn Word, None nếu không phải."""
+    style = paragraph.style
+    if style is None:
+        return None
+    style_id = getattr(style, "style_id", "") or ""
+    match = re.match(r"Heading(\d)", style_id)
+    if match:
+        return min(int(match.group(1)), 6)
+    if style_id == "Title":
+        return 1
+    # Tên style có thể bị bản địa hóa (vd "Tiêu đề 1") tùy máy tạo file.
+    match = re.match(r"(?:Heading|Tiêu đề)\s*(\d)", style.name or "")
+    if match:
+        return min(int(match.group(1)), 6)
+    if (style.name or "") == "Title":
+        return 1
+    return None
+
+
 def _load_docx_text(path: Path) -> str:
     try:
         from docx import Document
+        from docx.oxml.ns import qn
+        from docx.table import Table
+        from docx.text.paragraph import Paragraph
     except ImportError as exc:
         raise RuntimeError(
             "Chưa cài python-docx nên không đọc được DOCX. "
@@ -109,12 +228,26 @@ def _load_docx_text(path: Path) -> str:
         ) from exc
     try:
         document = Document(str(path))
-        parts = [p.text.strip() for p in document.paragraphs if p.text.strip()]
-        for table in document.tables:
-            for row in table.rows:
-                cells = [cell.text.strip() for cell in row.cells]
-                if any(cells):
-                    parts.append(" | ".join(cells))
+        parts = []
+        # Duyệt body theo đúng thứ tự để bảng nằm đúng vị trí, và đoạn
+        # văn mang style Heading thành heading markdown cho chunker.
+        for child in document.element.body.iterchildren():
+            if child.tag == qn("w:p"):
+                paragraph = Paragraph(child, document)
+                text = paragraph.text.strip()
+                if not text:
+                    continue
+                level = _docx_heading_level(paragraph)
+                if level:
+                    parts.append(f"{'#' * level} {text}")
+                else:
+                    parts.append(text)
+            elif child.tag == qn("w:tbl"):
+                table = Table(child, document)
+                for row in table.rows:
+                    cells = [cell.text.strip() for cell in row.cells]
+                    if any(cells):
+                        parts.append(" | ".join(cells))
     except Exception as exc:
         raise RuntimeError(f"Không đọc được file DOCX {path.name}: {exc}") from exc
     return "\n\n".join(parts)
@@ -164,53 +297,145 @@ def _overlap_tail(text: str, overlap_chars: int) -> str:
     return tail[first_space + 1 :].strip() if first_space >= 0 else tail.strip()
 
 
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
+
+
+def _parse_sections(text: str) -> list[tuple[str, list[str]]]:
+    """Chia văn bản thành các mục theo heading markdown.
+
+    Trả về danh sách (breadcrumb, [đoạn văn]) theo thứ tự xuất hiện,
+    breadcrumb dạng "Chương 2 > Ngữ pháp > Thể sai khiến". Heading luôn
+    mở mục mới nên chunk không bao giờ trộn nội dung của 2 mục. Mục chỉ
+    có heading mà không có nội dung thì không tạo chunk, nhưng vẫn nằm
+    trong breadcrumb của các mục con.
+    """
+    sections: list[tuple[str, list[str]]] = []
+    stack: list[tuple[int, str]] = []  # (cấp, tiêu đề) đang mở
+    paragraphs: list[str] = []
+    paragraph_lines: list[str] = []
+    in_code_fence = False
+
+    def flush_paragraph() -> None:
+        if paragraph_lines:
+            paragraphs.append("\n".join(paragraph_lines).strip())
+            paragraph_lines.clear()
+
+    def flush_section() -> None:
+        flush_paragraph()
+        if paragraphs:
+            breadcrumb = " > ".join(title for _, title in stack)
+            sections.append((breadcrumb, list(paragraphs)))
+            paragraphs.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            in_code_fence = not in_code_fence
+        match = None if in_code_fence else _HEADING_RE.match(stripped)
+        if match:
+            flush_section()
+            level = len(match.group(1))
+            title = match.group(2).strip()
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            stack.append((level, title))
+        elif stripped:
+            paragraph_lines.append(line.rstrip())
+        else:
+            flush_paragraph()
+    flush_section()
+    return sections
+
+
+def _chunk_section(
+    breadcrumb: str,
+    paragraphs: list[str],
+    max_chars: int,
+    overlap_chars: int,
+) -> list[str]:
+    """Chunk nội dung của 1 mục, gắn breadcrumb lên đầu mỗi chunk.
+
+    Overlap chỉ nối các chunk trong cùng mục; qua mục mới là cắt đứt
+    để không trộn chủ đề.
+    """
+    prefix = breadcrumb.strip()
+    budget = max_chars - (len(prefix) + 2 if prefix else 0)
+    budget = max(budget, 200)
+
+    bodies: list[str] = []
+    current = ""
+    for paragraph in paragraphs:
+        # Đoạn chắc chắn phải tách nhiều chunk thì chừa chỗ cho overlap,
+        # nếu không piece đầy budget sẽ không còn chỗ nối ngữ cảnh.
+        piece_cap = budget - overlap_chars if len(paragraph) > budget else budget
+        piece_cap = max(piece_cap, 200)
+        for piece in _split_long_text(paragraph, piece_cap):
+            candidate = f"{current}\n\n{piece}" if current else piece
+            if len(candidate) <= budget:
+                current = candidate
+                continue
+            if current:
+                bodies.append(current)
+            overlap = _overlap_tail(current, overlap_chars)
+            available = budget - len(piece) - 2
+            if overlap and available > 20:
+                overlap = _overlap_tail(overlap, min(overlap_chars, available))
+                current = f"{overlap}\n\n{piece}"
+            else:
+                current = piece
+    if current:
+        bodies.append(current)
+
+    if not prefix:
+        return bodies
+    return [f"{prefix}\n\n{body}" for body in bodies]
+
+
 def chunk_text(
     text: str,
     max_chars: int = DEFAULT_CHUNK_SIZE,
     overlap_chars: int = DEFAULT_CHUNK_OVERLAP,
 ):
-    """Create paragraph-aware chunks with heading context and controlled overlap."""
+    """Chunk theo mục heading: ranh giới tại heading, breadcrumb phân
+    cấp gắn đầu chunk, đoạn văn không bị cắt giữa chừng trừ khi quá dài.
+    """
     normalized = re.sub(r"\r\n?", "\n", text).strip()
     if not normalized:
         return []
 
-    paragraphs = [part.strip() for part in re.split(r"\n\s*\n", normalized) if part.strip()]
+    chunks: list[str] = []
+    for breadcrumb, paragraphs in _parse_sections(normalized):
+        chunks.extend(
+            _chunk_section(breadcrumb, paragraphs, max_chars, overlap_chars)
+        )
+    return chunks
+
+
+def chunk_csv_file(path: Path, max_chars: int = DEFAULT_CHUNK_SIZE) -> list[str]:
+    """Chunk CSV theo dòng dữ liệu: gộp nguyên dòng tới giới hạn, không
+    cắt giữa dòng (trừ dòng đơn lẻ dài hơn giới hạn). Không overlap vì
+    mỗi dòng là 1 bản ghi độc lập, overlap sẽ nhân đôi bản ghi.
+    """
+    with path.open("r", encoding="utf-8") as handle:
+        rows = list(csv.DictReader(handle))
+    lines = [
+        " | ".join(f"{key}: {value}" for key, value in row.items())
+        for row in rows
+    ]
+
     chunks: list[str] = []
     current = ""
-    current_heading = ""
-
-    for paragraph in paragraphs or [normalized]:
-        if paragraph.startswith("#"):
-            current_heading = paragraph.splitlines()[0].strip()
-
-        sections = _split_long_text(paragraph, max_chars)
-        for section in sections:
-            prefix = current_heading if current_heading and not section.startswith(current_heading) else ""
-            contextual_section = f"{prefix}\n\n{section}" if prefix else section
-            candidate = f"{current}\n\n{contextual_section}" if current else contextual_section
+    for line in lines:
+        for piece in _split_long_text(line, max_chars):
+            candidate = f"{current}\n{piece}" if current else piece
             if len(candidate) <= max_chars:
                 current = candidate
                 continue
-
-            if current and current.strip() != prefix:
-                chunks.append(current.strip())
-            overlap = _overlap_tail(current, overlap_chars)
-            base_parts = [part for part in (prefix, section) if part]
-            base = "\n\n".join(dict.fromkeys(base_parts))
-            if len(base) > max_chars:
-                base = section
-            available_overlap = max_chars - len(base) - 2
-            if overlap and available_overlap > 20:
-                overlap = _overlap_tail(overlap, min(overlap_chars, available_overlap))
-                current = "\n\n".join(part for part in (prefix, overlap, section) if part)
-                if len(current) > max_chars:
-                    current = "\n\n".join(part for part in (overlap, section) if part)
-            else:
-                current = base
-
+            if current:
+                chunks.append(current)
+            current = piece
     if current:
-        chunks.append(current.strip())
-
+        chunks.append(current)
     return chunks
 
 
@@ -240,10 +465,13 @@ def _relative_source(path: Path) -> str:
 def _prepare_chunks(path: Path) -> tuple[list[str], list[dict]]:
     """Chunk 1 file, trả về (danh sách chunk text, danh sách payload)."""
     source = _relative_source(path)
-    text = load_text(path)
+    if path.suffix.lower() == ".csv":
+        chunks = chunk_csv_file(path)
+    else:
+        chunks = chunk_text(load_text(path))
     documents: list[str] = []
     metadatas: list[dict] = []
-    for chunk_index, chunk in enumerate(chunk_text(text)):
+    for chunk_index, chunk in enumerate(chunks):
         documents.append(chunk)
         metadatas.append({
             "source": source,
